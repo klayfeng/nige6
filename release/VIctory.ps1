@@ -4,12 +4,13 @@ param([switch]$NoGui, [switch]$Warm)
 $ErrorActionPreference = 'Stop'
 # The .cmd starts PowerShell in a visible console with -NoExit, so that if anything fails before the
 # window opens the error stays on screen. Once this script runs, hide that console.
-Add-Type -Namespace VIctoryLauncher -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);'
+Add-Type -Namespace VIctoryLauncher -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h); [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);'
 if (-not $NoGui -and -not $Warm) { [void][VIctoryLauncher.Con]::ShowWindow([VIctoryLauncher.Con]::GetConsoleWindow(), 0) }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Exe = Join-Path $Root 'victory.exe'
 $Ini = Join-Path $Root 'victory.ini'
+$ProfilesDir = Join-Path $Root 'profiles'
 $Repo = 'eikkapine/victory-amd'
 $GameExeName = 'game_scarlett_master.exe'
 $TitleId = '7952987A'
@@ -50,18 +51,34 @@ function Get-Hardware {
 
 # ---------- settings ----------
 $Defaults = [ordered]@{
-    GameDir = ''; Quality = 'Auto'; Resolution = 'Auto'; Console = 'Auto'; FrameRate = 'Locked 30'; RayTracing = 'Off'
-    Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'On'; Ultrawide = 'Off'; SkipIntro = 'Off'; Extra = ''
+    GameDir = ''; Quality = 'Auto'; GraphicsPreset = 'Auto'; MotionBlur = 'Off'; TextureCap = 'Auto'; Resolution = 'Auto'; Console = 'Auto'; FrameRate = 'Locked 30'; RayTracing = 'Off'
+    Window = 'Borderless'; Overlay = 'Off'; OverlayCorner = 'top-right'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'On'; ShaderWait = 'Default'; Ultrawide = 'Off'; SkipIntro = 'Off'; CleanOverlays = 'Off'; AutoFocus = 'On'; Extra = ''
 }
-function Load-Settings {
+function Load-Settings([string]$FilePath = $Ini) {
     $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
-    if (Test-Path $Ini) { Get-Content $Ini | Where-Object { $_ -match '^(\w+)=(.*)$' } | ForEach-Object { $s[$Matches[1]] = $Matches[2] } }
+    if (Test-Path -LiteralPath $FilePath) { Get-Content -LiteralPath $FilePath | Where-Object { $_ -match '^(\w+)=(.*)$' } | ForEach-Object { $s[$Matches[1]] = $Matches[2] } }
     if (-not $s.GameDir) {
         foreach ($d in @((Split-Path $Root), $Root)) { if (Test-Path -LiteralPath (Join-Path $d $GameExeName)) { $s.GameDir = $d; break } }
     }
     $s
 }
-function Save-Settings($s) { $s.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" } | Set-Content $Ini -Encoding UTF8 }
+function Save-Settings($s, [string]$FilePath = $Ini) {
+    $parent = Split-Path -Parent $FilePath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force $parent | Out-Null }
+    $s.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" } | Set-Content -LiteralPath $FilePath -Encoding UTF8
+}
+function Get-ProfileNames {
+    $names = @('Default')
+    if (Test-Path -LiteralPath $ProfilesDir) {
+        $names += @(Get-ChildItem -LiteralPath $ProfilesDir -Filter '*.ini' -File -ErrorAction SilentlyContinue | Sort-Object BaseName | ForEach-Object { $_.BaseName })
+    }
+    $names
+}
+function Get-ProfilePath([string]$name) {
+    if (-not $name -or $name -eq 'Default') { return $Ini }
+    $safe = ($name -replace '[^A-Za-z0-9 _-]', '').Trim()
+    Join-Path $ProfilesDir "$safe.ini"
+}
 
 # Proven base (RAZDA4A-XEN balanced profile): every tier starts here.
 $Base = [ordered]@{
@@ -108,7 +125,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         # Leave headroom under the VRAM budget: Windows can shrink the budget during play, and what
         # does not fit spills into system RAM, where the GPU reads it slowly over PCIe (textures load
         # late or stay black). Texture room/keep and window caps below the base's policy corrupted textures.
-        'High'   { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_CARD_BUFFERS_MB = 512 }
+        'High'   { $e.VICTORY_TEXTURE_MAX = if ($hw.VramGB -ge 20) { 2048 } else { 1024 }; $e.VICTORY_CARD_BUFFERS_MB = 512 }
         'Medium' { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_TEXTURE_ROOM_PERCENT = 75; $e.VICTORY_TEXTURE_KEEP_PERCENT = 60
                    $e.VICTORY_CARD_BUFFERS_MB = 1024; $e.VICTORY_CARD_WINDOWS_MB = 768; $e.VICTORY_CARD_WINDOWS_PERCENT = 70
                    $e.VICTORY_CARD_ROOM_FOR_TARGETS_MB = 2560 }
@@ -216,6 +233,16 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $e.VICTORY_WINDOW_MODE = if ($s.Window -eq 'Borderless') { 'borderless' } else { 'windowed' }
     if ($s.Mouse -eq 'Off') { $e.VICTORY_KBM_PC = 0 }
     if ($s.Overlay -eq 'Off') { $e.VICTORY_PANEL = 0 }
+    if ($s.OverlayCorner -in 'top-right', 'top-left', 'bottom-right', 'bottom-left') { $e.VICTORY_PANEL_POS = $s.OverlayCorner }
+    # Optional texture size cap override (Auto uses the VRAM-scaled tier value above).
+    switch ($s.TextureCap) {
+        '512'      { $e.VICTORY_TEXTURE_MAX = 512 }
+        '1024'     { $e.VICTORY_TEXTURE_MAX = 1024 }
+        '2048'     { $e.VICTORY_TEXTURE_MAX = 2048 }
+        'Uncapped' { $e.VICTORY_TEXTURE_MAX = 0 }
+    }
+    # Optional per-frame shader pipeline wait cap (for pre-warmed caches; VICTORY_COMPUTE_WAIT_MS stays 5000).
+    if ($s.ShaderWait -eq 'Smooth 16ms') { $e.VICTORY_PIPELINE_WAIT_MS = 16 }
     # Performance mode: less memory (RAM, VRAM, shared GPU memory) and steadier frames for some picture:
     # smaller textures, native output instead of FSR to 4K, tight pools.
     if ($s.Performance -eq 'On') {
@@ -233,7 +260,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $e.VICTORY_SKIP_INTRO = if ($s.SkipIntro -eq 'On') { 1 } else { 0 }
     # Advanced switches: KEY=value pairs separated by ';' (values may contain spaces).
     foreach ($kv in ($s.Extra -split ';')) { if ($kv.Trim() -match '^((?:VICTORY|MIMALLOC)_\w+)=(.*)$') { $e[$Matches[1]] = $Matches[2].Trim() } }
-    [pscustomobject]@{ Env = $e; Console = $console; Summary = "$q quality, $res, $($s.FrameRate)" }
+    [pscustomobject]@{ Env = $e; Console = $console; Quality = $q; Summary = "$q quality, $res, $($s.FrameRate)" }
 }
 
 function Set-GameEnv($s, $tier) {
@@ -244,10 +271,28 @@ function Set-GameEnv($s, $tier) {
     foreach ($m in @($Base, $tier.Env)) { foreach ($k in $m.Keys) { Set-Item "env:$k" ([string]$m[$k]) } }
 }
 
-# Checks shared by Play and Warm Shaders; says why when something is missing.
-function Test-Ready($s) {
+# Checks shared by Play and Warm Shaders; validates required files, DLLs, and cache health.
+function Test-Ready($s, $tier = $null) {
     if (-not (Test-Path -LiteralPath $Exe)) { Show-Msg "victory.exe is missing from $Root.`nExtract the release zip again (some antivirus tools quarantine it)." 'OK' 'Error' | Out-Null; return $false }
     if (-not $s.GameDir -or -not (Test-Path -LiteralPath (Join-Path $s.GameDir $GameExeName))) { Show-Msg "Pick the game folder first (the one with $GameExeName)." 'OK' 'Warning' | Out-Null; return $false }
+    $issues = @()
+    if (-not (Test-Path -LiteralPath (Join-Path $s.GameDir 'MicrosoftGame.config'))) { $issues += 'MicrosoftGame.config is missing from the game folder.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $s.GameDir 'shaders.rpf'))) { $issues += 'shaders.rpf is missing from the game folder (shader pre-warming will fail).' }
+    if ($tier -and $tier.Env.Contains('VICTORY_FIDELITYFX_FRAMEGEN') -and $tier.Env.VICTORY_FIDELITYFX_FRAMEGEN -ne 0) {
+        $ffxDlls = @(Get-ChildItem -LiteralPath "$Rootidelityfx" -Filter '*.dll' -ErrorAction SilentlyContinue)
+        if (-not $ffxDlls.Count) { $issues += 'Frame generation is enabled, but no FidelityFX DLLs were found in fidelityfx\.' }
+    }
+    if ((Test-Path -LiteralPath $UwDll) -and (Get-FileHash -LiteralPath $UwDll -Algorithm SHA256).Hash -ne $UwSha) {
+        Remove-Item -LiteralPath $UwDll -Force -ErrorAction SilentlyContinue
+        $issues += 'VI-Ultrawide DLL hash mismatch detected; corrupt copy was removed and will be re-downloaded when needed.'
+    }
+    if ($s.Precompile -eq 'Off' -and -not (Test-Path -LiteralPath "$Root\cache")) {
+        $issues += 'Shader cache is empty while "Compile shaders first" is Off; expect heavy shader stutter in game.'
+    }
+    if ($issues.Count -and -not $NoGui -and -not $Warm) {
+        $msg = "Pre-launch integrity check found warnings:`n`n- " + ($issues -join "`n- ") + "`n`nContinue anyway?"
+        if ((Show-Msg $msg 'YesNo' 'Warning') -ne 'Yes') { return $false }
+    }
     $running = @(Get-Process victory -ErrorAction SilentlyContinue)
     if ($running) {
         # A first launch can sit without a window for minutes while shaders compile, or hang; offer a way out.
@@ -256,6 +301,76 @@ function Test-Ready($s) {
         $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
     }
     $true
+}
+
+# Applies in-engine graphics quality settings to the title's settings.xml under $Root\data.
+# Keeps settings.xml.orig on first run so switching back to Console restores byte-for-byte defaults.
+function Apply-GraphicsPreset($s, $tierQuality) {
+    $preset = switch ($s.GraphicsPreset) {
+        'Low'     { 'low' }
+        'Medium'  { 'medium' }
+        'High'    { 'high' }
+        'Console' { 'console' }
+        default   {
+            if ($s.Performance -eq 'On') { 'low' }
+            elseif ($tierQuality -eq 'Low') { 'low' }
+            elseif ($tierQuality -eq 'Medium') { 'medium' }
+            else { 'high' }
+        }
+    }
+    $dataDir = Join-Path $Root 'data'
+    if (-not (Test-Path -LiteralPath $dataDir)) { return }
+    $file = Get-ChildItem -LiteralPath $dataDir -Filter settings.xml -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -eq 'settings' } | Select-Object -First 1
+    if (-not $file) { return }
+    $orig = "$($file.FullName).orig"
+    if (-not (Test-Path -LiteralPath $orig)) { Copy-Item -LiteralPath $file.FullName -Destination $orig }
+    $presets = @{
+        low     = @{ lodScale = '0.700000'; grassLod = '0.500000'; motionBlur = 'false'; anisotropicFiltering = '8'
+                     ssroSampleCount = '1'; waterReflectionResX = '256'; waterReflectionResY = '128'; waterReflectionSSR = 'false'
+                     shadowParticleShadows = 'false'; shadowAlphaTintedShadows = 'false'; vehicleHDCount = '1'
+                     decorationResolutionShift = '1'; maxTexUpgradesPerFrame = '8' }
+        medium  = @{ lodScale = '0.850000'; grassLod = '0.750000'; motionBlur = 'false'; anisotropicFiltering = '16'
+                     ssroSampleCount = '1'; waterReflectionResX = '384'; waterReflectionResY = '192'; maxTexUpgradesPerFrame = '8' }
+        console = @{}
+        high    = @{ lodScale = '1.250000'; grassLod = '1.250000'; anisotropicFiltering = '16'
+                     waterReflectionResX = '1024'; waterReflectionResY = '512'; vehicleHDCount = '4'
+                     shadowLongShadows = 'true'; maxTexUpgradesPerFrame = '12' }
+    }
+    $values = @{}
+    foreach ($k in $presets[$preset].Keys) { $values[$k] = $presets[$preset][$k] }
+    if ($s.MotionBlur -eq 'Off') { $values['motionBlur'] = 'false' }
+    $xmlText = [IO.File]::ReadAllText($orig)
+    foreach ($k in $values.Keys) {
+        $xmlText = [regex]::Replace($xmlText, "(<$k value=`")[^`"]*(`" />)", "`${1}$($values[$k])`${2}")
+    }
+    [IO.File]::WriteAllText($file.FullName, $xmlText, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Terminates known conflicting background overlay helpers that can disturb D3D12 frame pacing or FSR Frame Gen.
+function Clear-ConflictingOverlays {
+    foreach ($procName in @('EOSOverlayRenderer-Win64-Shipping', 'EOSOverlayRenderer-Win32-Shipping', 'EpicWebHelper')) {
+        Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Minimizes the launcher and brings the game window to the foreground once it appears.
+function Focus-GameWindow($proc) {
+    if (-not $proc) { return }
+    if ($f) { $f.WindowState = [Windows.Forms.FormWindowState]::Minimized }
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            if ($proc.HasExited) { return }
+            $proc.Refresh()
+            $h = $proc.MainWindowHandle
+            if ($h -and $h -ne [IntPtr]::Zero) {
+                if ([VIctoryLauncher.Con]::IsIconic($h)) { [void][VIctoryLauncher.Con]::ShowWindow($h, 9) }
+                [void][VIctoryLauncher.Con]::SetForegroundWindow($h)
+                return
+            }
+        } catch { return }
+    }
 }
 
 # A new release unpacked into a new folder starts with no saves: offer the newest saves found in a
@@ -320,12 +435,14 @@ function Get-ResolutionMod($size) {
 }
 
 function Start-Game($s, $hw) {
-    if (-not (Test-Ready $s)) { return }
-    if (-not $NoGui) { Copy-OldSaves }
     $tier = Get-Tier $hw $s
+    if (-not (Test-Ready $s $tier)) { return }
+    if (-not $NoGui) { Copy-OldSaves }
     if ($tier.Env.Contains('VICTORY_ULTRAWIDE_DLL') -and -not (Get-ResolutionMod $tier.Env.VICTORY_DISPLAY_MODE)) {
         $tier = Get-Tier $hw $s $true
     }
+    if ($s.CleanOverlays -eq 'On') { Clear-ConflictingOverlays }
+    Apply-GraphicsPreset $s $tier.Quality
     Set-GameEnv $s $tier
     # Translate every shader and compile every pipeline earlier runs met before the game starts, so play
     # does not stutter on them. Both skip what is done (~1 s when nothing changed); after an update or a
@@ -343,7 +460,8 @@ function Start-Game($s, $hw) {
     @("$($hw.Cpu) | $($hw.Threads) threads | $($hw.RamGB) GB RAM | $($hw.Gpu) $($hw.Gen) $($hw.VramGB) GB", $tier.Summary, "console=$($tier.Console)") +
         (Get-ChildItem env: | Where-Object Name -match '^(VICTORY|MIMALLOC)_' | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) |
         Set-Content "$Root\logs\settings-$stamp.txt"
-    Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList @('run', '--console', $tier.Console, "`"$(Join-Path $s.GameDir $GameExeName)`"", '--execute')
+    $gameProc = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList @('run', '--console', $tier.Console, "`"$(Join-Path $s.GameDir $GameExeName)`"", '--execute') -PassThru
+    if ($s.AutoFocus -ne 'Off') { Focus-GameWindow $gameProc }
 }
 
 # Temp batch file: translate all shaders (shaders.rpf + the game exe), then compile every recorded pipeline.
@@ -461,7 +579,12 @@ $help = @{
     FrameGen    = "Needs the Upscaler on. Doubles the frames you see, not the game speed.`nBelow about 25 real fps it smears moving objects."
     Performance = "Uses less video memory and RAM: textures at most 512 px, smaller spare buffers.`n`nOn Series X it also turns OFF FSR and frame generation (the PC FSR there only runs as FSR to 4K, which needs the memory). Upscaler, Upscale quality and Frame generation then do nothing.`n`nLeave it off on 16 GB cards and PCs with 32 GB of RAM."
     Ultrawide   = "Off by default (the mod can break the pause map). On: on a monitor wider than 16:9 (21:9, 32:9) the game runs at the monitor's size with the right FOV and HUD (the free VI-Ultrawide mod, downloaded once).`nWith FSR and frame generation there: Series X profile. On Series S the game's own upscaler runs.`nOff: the profile's own size, shown with bars."
-    Precompile  = "Before every start, compiles the shaders earlier sessions met, so play does not stutter.`nAbout a second when nothing changed; several minutes after an update or a driver update."
+    Precompile     = "Before every start, compiles the shaders earlier sessions met, so play does not stutter.`nAbout a second when nothing changed; several minutes after an update or a driver update."
+    GraphicsPreset = "Tunes the game's own settings.xml (LOD, grass, shadows, 16x anisotropic filtering, water reflections, texture upgrade speed).`nAuto follows Quality; Console restores the original settings.xml.orig backup."
+    MotionBlur     = "Off disables in-game motion blur in settings.xml, which noticeably improves FSR 3/4 sharpness and reduces Frame Generation smearing."
+    TextureCap     = "Caps maximum texture size (VICTORY_TEXTURE_MAX). Auto uses 2048 on 20 GB+ VRAM cards, 1024 on 12-19 GB, and 512 on 8 GB cards."
+    ShaderWait     = "Smooth 16ms sets VICTORY_PIPELINE_WAIT_MS=16 to cap mid-play shader compile hitches (run Warm Shaders first). Keeps compute wait at 5000 ms."
+    OverlayCorner  = "Screen corner for the F3 performance overlay (VICTORY_PANEL_POS). Default top-right avoids covering top-left quest text."
 }
 function Add-Row($label, $key, $items) {
     $l = New-Object Windows.Forms.Label -Property @{ Text = $label; Location = "22,$($script:y + 3)"; Size = '150,24' }
@@ -475,7 +598,18 @@ function Add-Row($label, $key, $items) {
     if ($help[$key]) { $tips.SetToolTip($l, $help[$key]); $tips.SetToolTip($c, $help[$key]); $l.Text += ' (?)' }
     $f.Controls.AddRange(@($l, $c)); $script:boxes[$key] = $c; $script:y += 36
 }
+$pl = New-Object Windows.Forms.Label -Property @{ Text = 'Profile (?)'; Location = "22,$($y + 3)"; Size = '150,24' }
+$pc = New-Object Windows.Forms.ComboBox -Property @{ DropDownStyle = 'DropDownList'; Location = "180,$y"; Size = '178,26'; BackColor = $Panel; ForeColor = $Text; FlatStyle = 'Flat' }
+$pSave = New-Object Windows.Forms.Button -Property @{ Text = 'Save'; Location = "364,$($y - 1)"; Size = '56,28'; FlatStyle = 'Flat'; BackColor = $Panel; ForeColor = $Text }
+$pDel = New-Object Windows.Forms.Button -Property @{ Text = 'Del'; Location = "424,$($y - 1)"; Size = '56,28'; FlatStyle = 'Flat'; BackColor = $Panel; ForeColor = $Text }
+$tips.SetToolTip($pl, 'Switch between saved visual/FPS profiles (stored in profiles\*.ini) or save your current setup.')
+$tips.SetToolTip($pc, 'Pick a saved profile to load all launcher settings.')
+$pc.Items.AddRange((Get-ProfileNames)); $pc.SelectedIndex = 0
+$f.Controls.AddRange(@($pl, $pc, $pSave, $pDel)); $y += 36
 Add-Row 'Quality' 'Quality' @('Auto', 'High', 'Medium', 'Low')
+Add-Row 'In-game graphics' 'GraphicsPreset' @('Auto', 'Console', 'Low', 'Medium', 'High')
+Add-Row 'Motion blur' 'MotionBlur' @('Off', 'Default')
+Add-Row 'Texture cap' 'TextureCap' @('Auto', '512', '1024', '2048', 'Uncapped')
 Add-Row 'Resolution' 'Resolution' @('Auto', '1080p', '1440p', '4K')
 Add-Row 'Console profile' 'Console' @('Auto', 'Series S', 'Series X (heavier)')
 if ($s.Console -like 'Series X*') { $boxes.Console.SelectedItem = 'Series X (heavier)' }
@@ -488,13 +622,19 @@ Add-Row 'Ray tracing' 'RayTracing' @('Off', 'Software')
 Add-Row 'Window' 'Window' @('Borderless', 'Windowed')
 Add-Row 'Ultrawide' 'Ultrawide' @('Off', 'On')
 Add-Row 'F3 overlay at start' 'Overlay' @('Off', 'On')
+Add-Row 'Overlay corner' 'OverlayCorner' @('top-right', 'top-left', 'bottom-right', 'bottom-left')
 Add-Row 'Mouse and keyboard' 'Mouse' @('On', 'Off')
 Add-Row 'Performance mode' 'Performance' @('Off', 'On')
 Add-Row 'Compile shaders first' 'Precompile' @('On', 'Off')
+Add-Row 'Shader stall cap' 'ShaderWait' @('Default', 'Smooth 16ms')
 
-$skipIntro = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Skip intro movie'; Location = "22,$y"; Size = '458,26'; ForeColor = $Text; Checked = ($s.SkipIntro -eq 'On') }
+$skipIntro = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Skip intro movie'; Location = "22,$y"; Size = '145,26'; ForeColor = $Text; Checked = ($s.SkipIntro -eq 'On') }
 $tips.SetToolTip($skipIntro, 'Fast-forwards startup videos before gameplay. In-game cutscenes are unaffected.')
-$f.Controls.Add($skipIntro); $y += 36
+$cleanOverlays = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Clean overlays'; Location = "175,$y"; Size = '140,26'; ForeColor = $Text; Checked = ($s.CleanOverlays -eq 'On') }
+$tips.SetToolTip($cleanOverlays, 'Closes conflicting background overlay renderers (Epic/EOS overlay helpers) before launching.')
+$autoFocus = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Auto-focus game'; Location = "322,$y"; Size = '158,26'; ForeColor = $Text; Checked = ($s.AutoFocus -ne 'Off') }
+$tips.SetToolTip($autoFocus, 'Minimizes the launcher and brings the game window to the foreground on start.')
+$f.Controls.AddRange(@($skipIntro, $cleanOverlays, $autoFocus)); $y += 36
 
 $gl = New-Object Windows.Forms.Label -Property @{ Text = 'Game folder'; Location = "22,$($y + 3)"; Size = '150,24' }
 $gt = New-Object Windows.Forms.TextBox -Property @{ Text = $s.GameDir; Location = "180,$y"; Size = '230,26'; BackColor = $Panel; ForeColor = $Text; BorderStyle = 'FixedSingle' }
@@ -511,8 +651,58 @@ $f.Controls.Add($tierl); $y += 30
 function Read-Form {
     foreach ($k in $boxes.Keys) { $s[$k] = [string]$boxes[$k].SelectedItem }
     $s.SkipIntro = if ($skipIntro.Checked) { 'On' } else { 'Off' }
+    $s.CleanOverlays = if ($cleanOverlays.Checked) { 'On' } else { 'Off' }
+    $s.AutoFocus = if ($autoFocus.Checked) { 'On' } else { 'Off' }
     $s.GameDir = $gt.Text.Trim(); $s.Extra = $xt.Text.Trim()
 }
+function Apply-SettingsToForm($loaded) {
+    foreach ($k in $boxes.Keys) {
+        $c = $boxes[$k]
+        $c.SelectedItem = $loaded[$k]
+        if ($c.SelectedIndex -lt 0) {
+            $base = "$($loaded[$k])" -replace ' \(.*$', ''
+            $same = @($c.Items | Where-Object { ("$_" -replace ' \(.*$', '') -eq $base })
+            if ($same) { $c.SelectedItem = $same[0] } else { $c.SelectedIndex = 0 }
+        }
+    }
+    $skipIntro.Checked = ($loaded.SkipIntro -eq 'On')
+    $cleanOverlays.Checked = ($loaded.CleanOverlays -eq 'On')
+    $autoFocus.Checked = ($loaded.AutoFocus -ne 'Off')
+    $gt.Text = $loaded.GameDir; $xt.Text = $loaded.Extra
+    Show-Tier
+}
+$pc.Add_SelectedIndexChanged({
+    $sel = [string]$pc.SelectedItem
+    $pFile = Get-ProfilePath $sel
+    if (Test-Path -LiteralPath $pFile) {
+        $loaded = Load-Settings $pFile
+        Apply-SettingsToForm $loaded
+    }
+})
+$pSave.Add_Click({
+    Read-Form
+    $prompt = New-Object Windows.Forms.Form -Property @{ Text = 'Save Profile'; Size = '340,130'; StartPosition = 'CenterParent'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; BackColor = $Dark; ForeColor = $Text }
+    $tb = New-Object Windows.Forms.TextBox -Property @{ Text = $(if ($pc.SelectedItem -and $pc.SelectedItem -ne 'Default') { $pc.SelectedItem } else { 'High-Visuals' }); Location = '16,18'; Size = '290,26'; BackColor = $Panel; ForeColor = $Text }
+    $ok = New-Object Windows.Forms.Button -Property @{ Text = 'Save'; DialogResult = [Windows.Forms.DialogResult]::OK; Location = '226,56'; Size = '80,28'; FlatStyle = 'Flat'; BackColor = $Red; ForeColor = 'White' }
+    $prompt.AcceptButton = $ok; $prompt.Controls.AddRange(@($tb, $ok))
+    if ($prompt.ShowDialog($f) -eq 'OK') {
+        $name = ($tb.Text -replace '[^A-Za-z0-9 _-]', '').Trim()
+        if ($name -and $name -ne 'Default') {
+            Save-Settings $s (Get-ProfilePath $name)
+            $pc.Items.Clear(); $pc.Items.AddRange((Get-ProfileNames)); $pc.SelectedItem = $name
+        } elseif ($name -eq 'Default') {
+            Save-Settings $s $Ini
+        }
+    }
+})
+$pDel.Add_Click({
+    $sel = [string]$pc.SelectedItem
+    if (-not $sel -or $sel -eq 'Default') { Show-Msg 'The Default profile cannot be deleted.' | Out-Null; return }
+    if ((Show-Msg "Delete profile '$sel'?" 'YesNo' 'Question') -eq 'Yes') {
+        Remove-Item -LiteralPath (Get-ProfilePath $sel) -Force -ErrorAction SilentlyContinue
+        $pc.Items.Clear(); $pc.Items.AddRange((Get-ProfileNames)); $pc.SelectedIndex = 0
+    }
+})
 function Show-Tier {
     Read-Form
     $t = Get-Tier $hw $s

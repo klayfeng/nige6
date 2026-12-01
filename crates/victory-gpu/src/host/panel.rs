@@ -144,10 +144,10 @@ fn corner() -> Corner {
     *CORNER.get_or_init(|| {
         let v = std::env::var("VICTORY_PANEL_POS").unwrap_or_default();
         match v.trim().to_ascii_lowercase().as_str() {
-            "top-right" | "tr" | "right" => Corner::TopRight,
+            "top-left" | "tl" | "left" => Corner::TopLeft,
             "bottom-right" | "br" => Corner::BottomRight,
             "bottom-left" | "bl" => Corner::BottomLeft,
-            _ => Corner::TopLeft,
+            _ => Corner::TopRight,
         }
     })
 }
